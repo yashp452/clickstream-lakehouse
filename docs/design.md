@@ -59,11 +59,19 @@ Agreement check against the source column:
   and feeds the incident detector's triage.
 
 Late data:
-- A late event can split one session into two or merge two into one.
-  Sessions are therefore recomputed for every event date inside the gold
-  lookback window (see section 5), not appended once.
-- `session_id` values for affected sessions can change after late data
-  arrives. Consumers must join on the recomputed table, not cache ids.
+- Adding an event can only shrink gaps, never widen them. So a late event
+  can extend a session or merge two sessions, but never split one. A split
+  only happens if an event is removed (for example a duplicate deleted on
+  rerun).
+- Effect of a late event on `session_id`, by where its `event_time` lands:
+  - inside a session or after its last event: session extends, id unchanged
+  - before a session's first event (within the gap threshold): the start
+    time moves earlier, so the id changes
+  - inside a gap, bridging two sessions: they merge, the earlier session
+    keeps its id and the later session's id disappears
+- Sessions are therefore recomputed for every event date inside the gold
+  lookback window (see section 5), not appended once. Consumers must join on
+  the recomputed table, not cache ids.
 
 Edge cases the unit tests must cover:
 - Gap exactly equal to the threshold (same session) vs one second over
@@ -71,6 +79,7 @@ Edge cases the unit tests must cover:
 - Session crossing midnight UTC (counts toward the start date).
 - Two events with identical `event_time` for the same user.
 - A late event that fills a gap and merges two sessions.
+- A late event earlier than a session's first event (start and id change).
 - A user with a single event (a one-event session).
 
 TODO: funnel, retention, revenue, experiment metrics.
