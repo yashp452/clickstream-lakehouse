@@ -82,7 +82,53 @@ Edge cases the unit tests must cover:
 - A late event earlier than a session's first event (start and id change).
 - A user with a single event (a one-event session).
 
-TODO: funnel, retention, revenue, experiment metrics.
+### 4.2 Funnel and conversion
+
+Grain: one row per session (section 4.1), attributed to `session_date`.
+Only `view`, `cart` and `purchase` events take part; other app events are
+ignored by the funnel.
+
+Step flags per session (presence, not order):
+- `has_view`: at least one `view` event.
+- `has_cart`: `has_view` and at least one `cart` event.
+- `has_purchase`: `has_view` and at least one `purchase` event. A cart is
+  not required (see below).
+
+Daily metrics:
+- `view_sessions` = count of sessions with `has_view`.
+- `cart_rate` = sessions with `has_cart` / `view_sessions`.
+- `conversion_rate` = sessions with `has_purchase` / `view_sessions`.
+  This is the headline metric the incident detector monitors.
+
+Why presence and not strict order:
+- Events inside a session can arrive with near-identical timestamps or
+  slightly out of order (client clocks, batching). A strict order rule would
+  turn timing noise into fake funnel drop-off.
+
+Why purchase does not require a cart:
+- The source data contains purchasing sessions with no cart event (a
+  buy-now flow or a tracking gap). Requiring a cart would silently remove
+  real purchases from conversion. As a result the purchase step is not
+  strictly a subset of the cart step, and the funnel chart must not imply it
+  is.
+
+Health signals (data health, not product metrics):
+- `purchase_without_cart_rate` = purchasing sessions with no cart event /
+  purchasing sessions.
+- `purchase_without_view_count` = sessions with a purchase but no view. These
+  are excluded from conversion (no denominator) but counted.
+- A sudden change in either one, especially within a single `app_version`,
+  points to a tracking change rather than a change in user behaviour.
+
+Slicing:
+- `app_version` and `device_os` are taken from the session's first event.
+  A mid-session app upgrade is rare and is accepted as noise.
+- Category slices use a session x category grain: a session counts in
+  category C's funnel if it viewed a product in C, and its cart or purchase
+  flags only count events in C. A session that browses several categories
+  appears in each, so category slices do not sum to the total.
+
+TODO: retention, revenue, experiment metrics.
 
 ## 5. Time semantics
 
@@ -172,6 +218,16 @@ cross midnight).
 Window size: 3 days is a starting point. A larger window catches more late
 data but reprocesses more each run and keeps metrics provisional longer. To
 revisit once the generator's lateness distribution is measured.
+
+### 9.3 Funnel definition
+
+| Option | Decision | Reason |
+|---|---|---|
+| Raw event counts per step | Rejected | Repeated carts in one session push step ratios above 100%. |
+| User-per-day grain | Rejected for now | Useful for marketing, but hides visit-level behaviour; can be added later. |
+| Session grain, strict step order | Rejected | Timestamp noise becomes fake drop-off; drops buy-now purchases. |
+| Session grain, presence-based, purchase needs view only | Chosen | Robust to ordering noise, keeps real purchases, anomalies tracked as health signals. |
+| Product-level funnel (view X, then cart X) | Deferred | More realistic but much more complex; a stretch idea. |
 
 ## 10. Open questions and risks
 
