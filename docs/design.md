@@ -171,7 +171,46 @@ Edge cases the unit tests must cover:
 - Cohort whose day 7 is in the future (null, not 0).
 - Late event that is a cohort's day-7 return, arriving inside the window.
 
-TODO: revenue, experiment metrics.
+### 4.4 Revenue
+
+Source constraints:
+- The source data has no order id, no quantity and no refunds. Each
+  `purchase` event is one unit of one product at its `price`.
+- Currency is not stated in the source; it is assumed to be USD.
+
+Definitions:
+- `revenue` = sum of `price` over deduplicated silver `purchase` events,
+  attributed by `event_date`. Rows with null or negative `price` are
+  quarantined in silver and never counted.
+- This is gross revenue. Net revenue (refunds, cancellations) is out of scope
+  because the source cannot support it.
+- `revenue_per_view_session` = `revenue` / `view_sessions` (section 4.2).
+
+Why the incident detector watches ratios as well as volumes:
+- Volume metrics (`view_sessions`, `revenue`) move with traffic. Ratio
+  metrics (`conversion_rate`, `revenue_per_view_session`) move with user
+  behaviour. Each catches failures the other misses:
+
+  | Day | View sessions | Revenue | Revenue per view session | Cause |
+  |---|---|---|---|---|
+  | Normal weekday | 10,000 | 30,000 | 3.00 | none |
+  | Quiet Sunday | 6,000 | 18,000 | 3.00 | normal weekly pattern |
+  | Checkout bug | 10,000 | 21,000 | 2.10 | users cannot buy |
+  | Traffic loss | 5,000 | 15,000 | 3.00 | campaign ended or tracking lost |
+
+  (Illustrative numbers, not measured.)
+- Revenue decomposes into factors, which triage uses to say which part
+  moved:
+
+  `revenue = view_sessions x conversion_rate x revenue_per_purchasing_session`
+
+  - `view_sessions` moved: traffic, outage or lost tracking.
+  - `conversion_rate` moved: checkout, UX or an experiment.
+  - `revenue_per_purchasing_session` moved: pricing or product mix.
+- Weekly patterns are also handled by the anomaly baseline (same-weekday
+  comparison, section 8); the ratio is not the only defence.
+
+TODO: experiment metrics.
 
 ## 5. Time semantics
 
@@ -289,3 +328,5 @@ revisit once the generator's lateness distribution is measured.
 - Should sessions longer than some limit (for example 12 hours) be flagged
   as a data quality issue (likely bots or a tracking bug)? To decide in
   section 6.
+- Should the replay generator shift the source dates (2019) to the present?
+  To decide in phase 2.
