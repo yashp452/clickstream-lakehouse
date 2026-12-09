@@ -86,7 +86,54 @@ TODO: funnel, retention, revenue, experiment metrics.
 
 ## 5. Time semantics
 
-TODO
+Timestamps:
+- `event_time`: when the event happened on the client.
+- `received_ts`: when the pipeline received it (set by the generator, which
+  stands in for the collection endpoint).
+- All timestamps are stored and compared in UTC. `event_date` is the UTC date
+  of `event_time`. Local-time reporting, if ever needed, is a presentation
+  concern and not part of the tables.
+
+Attribution:
+- Every metric is attributed by `event_time`, never by `received_ts`.
+  Attributing by arrival would move a Monday purchase that arrives on
+  Wednesday into Wednesday's revenue, creating a fake drop and a fake spike.
+- Session metrics are attributed by `session_date` (section 4.1).
+
+Lookback window:
+- Each gold run recomputes all event dates in
+  `[run_date - lookback_days, run_date]` and overwrites exactly those dates
+  (Delta `replaceWhere` on `event_date`). Rerunning the same window with the
+  same input gives the same tables.
+- `lookback_days` is config, default 3.
+- Finality promise: metrics for date D are final once the run for
+  D + `lookback_days` has completed. Dashboards should mark dates inside the
+  window as provisional.
+- Session buffer: to sessionize correctly at the window's start, the run
+  reads one extra day of events before the window. Sessions whose
+  `session_date` falls before the window are used only to assign events
+  correctly and are not rewritten.
+
+Lateness:
+- `lateness = received_ts - event_time`. It depends only on the event, not
+  on when a job ran, so it is the same on every rerun.
+- An event is `beyond_lookback` when
+  `date(received_ts) - event_date > lookback_days`. Such events are never
+  dropped: they are kept in bronze and silver, but the regular gold run will
+  not pick them up.
+- Daily data-health signals for the incident detector: late-event rate
+  (lateness over 1 hour) and beyond-lookback count. A rising late rate points
+  to an upstream delivery problem, not a business change.
+- Repair path: the parameterised backfill job (phase 6) recomputes any given
+  date range on demand.
+
+How this fails and how we detect it:
+- Pipeline outage longer than the window: events received during the outage
+  are on time by the definition above, but their dates have left the window
+  by the time a run happens. Detected by the freshness check (section 7);
+  fixed by a backfill over the outage dates.
+- Client clock skew (`event_time` in the future relative to `received_ts`):
+  to be decided in section 6.
 
 ## 6. Data quality and failure handling
 
@@ -113,6 +160,18 @@ TODO
 Midnight handling: count toward the start day (chosen) vs split the session
 at midnight (rejected: inflates session counts and breaks funnel paths that
 cross midnight).
+
+### 9.2 Metric time attribution and late data
+
+| Option | Decision | Reason |
+|---|---|---|
+| A. Attribute by `received_ts`, append only | Rejected | Simple, but late data shifts metrics to the wrong day and looks like a real anomaly. |
+| B. Attribute by `event_time`, recompute a lookback window | Part of chosen option | Correct dates, bounded reprocessing cost. |
+| C. B plus tracking events beyond the window | Chosen | Same as B, and beyond-window events become a measured health signal with a backfill repair path. |
+
+Window size: 3 days is a starting point. A larger window catches more late
+data but reprocesses more each run and keeps metrics provisional longer. To
+revisit once the generator's lateness distribution is measured.
 
 ## 10. Open questions and risks
 
