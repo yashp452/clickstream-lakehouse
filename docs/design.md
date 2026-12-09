@@ -128,7 +128,50 @@ Slicing:
   flags only count events in C. A session that browses several categories
   appears in each, so category slices do not sum to the total.
 
-TODO: retention, revenue, experiment metrics.
+### 4.3 Retention (D1, D7)
+
+Cohort:
+- A user's `cohort_date` is the UTC `event_date` of their first valid event
+  of any type (first seen). Purchase-based retention is a possible later
+  addition, not part of this definition.
+
+Retention:
+- A user is active on a day if they have at least one valid silver event
+  with that `event_date`.
+- `dN_retention(cohort_date)` = users in the cohort active on exactly
+  `cohort_date + N` / cohort size, for N in (1, 7). Exact day, not "within N
+  days"; the two are different metrics and are often confused.
+
+Left censoring (users who existed before our data starts):
+- The source data has a hard start date. A long-time customer whose first
+  event in our data is on that date looks like a new user, which inflates
+  early-cohort retention.
+- Mitigation: cohorts in the first `retention_warmup_days` (config, default
+  7) of the dataset are not reported. This reduces the bias; it does not
+  remove it, and the README must say so.
+
+Right censoring (outcomes not yet observable):
+- If `cohort_date + N` is later than the latest event date in the data,
+  `dN_retention` is stored as null, never 0. A 0 would look like a retention
+  collapse on every recent cohort and trigger false incidents.
+- `dN_retention` for cohort D is final once the run for
+  D + N + `lookback_days` has completed.
+
+Recompute window:
+- An event on date E can change cohort E (membership), cohort E - 1 (D1)
+  and cohort E - 7 (D7). Each run reprocesses event dates in the lookback
+  window, so it must recompute cohorts from
+  `run_date - lookback_days - 7` to `run_date`.
+- General rule used throughout this design: a metric's recompute window is
+  the late-data lookback plus the longest time span the metric looks across.
+
+Edge cases the unit tests must cover:
+- User active on day 1 and day 7 (counts in both).
+- User active on day 2 to 6 only (counts in neither).
+- Cohort whose day 7 is in the future (null, not 0).
+- Late event that is a cohort's day-7 return, arriving inside the window.
+
+TODO: revenue, experiment metrics.
 
 ## 5. Time semantics
 
@@ -228,6 +271,18 @@ revisit once the generator's lateness distribution is measured.
 | Session grain, strict step order | Rejected | Timestamp noise becomes fake drop-off; drops buy-now purchases. |
 | Session grain, presence-based, purchase needs view only | Chosen | Robust to ordering noise, keeps real purchases, anomalies tracked as health signals. |
 | Product-level funnel (view X, then cart X) | Deferred | More realistic but much more complex; a stretch idea. |
+
+### 9.4 Retention
+
+| Option | Decision | Reason |
+|---|---|---|
+| Cohort by first purchase | Deferred | Answers "do buyers return", a narrower question. |
+| Cohort by first seen | Chosen | Answers "do people come back at all". |
+| "Within N days" retention | Rejected | Smoother, but a different metric that is easy to misread as DN. |
+| Exact-day DN retention | Chosen | Standard definition. |
+| Ignore left censoring | Rejected | Early cohorts look falsely healthy. |
+| Exclude cohorts before a warm-up period | Chosen | Cheap; reduces the bias, stated as a limitation. |
+| Require N days of prior inactivity per user | Rejected | Cleaner but discards far more data. |
 
 ## 10. Open questions and risks
 
