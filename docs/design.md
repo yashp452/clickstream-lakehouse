@@ -210,7 +210,119 @@ Why the incident detector watches ratios as well as volumes:
 - Weekly patterns are also handled by the anomaly baseline (same-weekday
   comparison, section 8); the ratio is not the only defence.
 
-TODO: experiment metrics.
+### 4.5 Experiment metrics
+
+Experiment config (in config, not code), one entry per experiment:
+- `experiment_id`, `start_date`, planned `end_date`, variants with their
+  planned split (for example control 50, treatment 50), the primary metric
+  and the secondary metrics.
+
+Assignment:
+- The randomization unit is the user. A user's variant is a deterministic
+  hash of (`experiment_id`, `user_id`) mod 100, mapped onto the split
+  buckets. The same user always gets the same variant and a rerun
+  reproduces it. Including `experiment_id` in the hash keeps assignments in
+  different experiments independent of each other.
+- In this project the generator performs the assignment and stamps
+  `experiment_variant` on each event. It stands in for the app's assignment
+  service.
+- Without an injected effect, assignment is random with respect to
+  behaviour, so the experiment is an A/A test. Over many A/A runs about 5%
+  should come out significant at alpha 0.05; a higher rate means the
+  statistics are wrong.
+
+Exposure:
+- A user is exposed at their first valid silver event that carries a
+  non-null `experiment_variant` and has `event_time` inside
+  [`start_date`, `end_date`].
+- Only that user's events from the exposure time to the end of `end_date`
+  count. Events before exposure cannot have been caused by the treatment and
+  would only dilute the effect.
+- A user whose events carry more than one variant is excluded from the
+  analysis and counted. `multi_variant_user_rate` = such users / exposed
+  users is a data-health signal: a rise means assignment or tracking broke.
+
+Unit of analysis:
+- One row per user per experiment, matching the randomization unit.
+- Why not sessions: sessions of the same user are correlated (a heavy buyer
+  contributes many). Tests that treat them as independent underestimate the
+  variance and produce false positives.
+
+Metrics per user, over the exposure window:
+- `converted`: 1 if the user has at least one `purchase` event, else 0.
+- `revenue`: sum of `price` over the user's `purchase` events, 0 if none.
+  Users with zero revenue are kept; dropping them turns the metric into
+  revenue per buyer, a different metric.
+
+Metrics per variant:
+- `users` = analysed users, `conversion` = mean of `converted`,
+  `revenue_per_user` = mean of `revenue`.
+- The primary metric (default `conversion`) decides the result. Secondary
+  metrics (default `revenue_per_user`) are supporting evidence only:
+  testing many metrics makes one look significant by chance.
+
+Statistics (treatment t against control c, two-sided, `alpha` config,
+default 0.05):
+- Computed from per-variant aggregates n, sum(x) and sum(x^2), produced by
+  one Spark aggregation. No raw rows are collected and nothing is cached.
+  mean = sum / n; sample variance s^2 = (sum(x^2) - n * mean^2) / (n - 1).
+- Absolute difference d = mean_t - mean_c, with standard error
+  SE = sqrt(s_t^2 / n_t + s_c^2 / n_c) and 95% CI d +/- 1.96 * SE.
+- p-value: for `conversion`, the two-proportion z-test (pooled proportion
+  for the standard error under the null hypothesis); for `revenue_per_user`,
+  Welch's t-test (unequal variances). Revenue is heavy-tailed, but with
+  thousands of users per variant the sample means are close to normal.
+- Relative lift r = mean_t / mean_c - 1. Its CI uses the delta method,
+  because the denominator is itself an estimate:
+  Var(r) ~= var_t / mean_c^2 + mean_t^2 * var_c / mean_c^4,
+  where var_v = s_v^2 / n_v. CI is r +/- 1.96 * sqrt(Var(r)). If mean_c is
+  0, relative lift and its CI are null.
+
+Sample Ratio Mismatch (SRM) check:
+- Chi-square goodness-of-fit test of analysed users per variant against the
+  planned split, with (number of variants - 1) degrees of freedom.
+- Flagged when p < `srm_p_threshold` (config, default 0.001). The strict
+  threshold matters because the check runs every day for every experiment;
+  at 0.05 it would raise false alarms routinely, while real assignment bugs
+  give far smaller p-values.
+- When flagged, the result is not reported: difference, lift, CIs and
+  p-values are null and only the counts are shown, so the cause can be
+  investigated. A skewed split means the groups differ for some reason
+  other than the treatment, and every lift number is biased in an unknown
+  direction.
+- The check runs on analysed users (after excluding multi-variant users),
+  so an exclusion that hits one variant harder also triggers it.
+
+Result status (per experiment, metric and run date), first match wins:
+- `invalid_srm`: the SRM check failed.
+- `provisional`: the run date is before `end_date + lookback_days`. Numbers
+  are shown, without a verdict.
+- `final_significant` / `final_not_significant`: the experiment has ended
+  and its last dates are final (section 5).
+- Why no verdict before the end: checking a fixed-horizon test daily and
+  stopping at the first p < 0.05 pushes the false positive rate well above
+  5% (the peeking problem).
+
+Recompute window:
+- Each run recomputes the whole experiment, event dates
+  [`start_date`, min(`run_date`, `end_date`)]. By the general rule the span
+  is the entire experiment, since one late event can change a user's
+  exposure time, conversion or revenue. At our data size this is cheap.
+
+What this requires from the generator (phase 2):
+- Deterministic hash-based assignment, as above.
+- An injectable treatment effect of known size, so the measured lift can be
+  checked against the truth.
+- An injectable broken split (for example dropping part of one variant's
+  users), which must produce `invalid_srm`.
+
+Edge cases the unit tests must cover:
+- User with no purchase (`converted` 0, `revenue` 0, still counted).
+- Purchase before the user's exposure (not counted).
+- User with events in two variants (excluded and counted).
+- Control mean of 0 (relative lift null, no division error).
+- Split matching the plan (SRM passes) and a skewed split (SRM fails).
+- Run date before the end of the experiment (`provisional`).
 
 ## 5. Time semantics
 
@@ -323,6 +435,25 @@ revisit once the generator's lateness distribution is measured.
 | Exclude cohorts before a warm-up period | Chosen | Cheap; reduces the bias, stated as a limitation. |
 | Require N days of prior inactivity per user | Rejected | Cleaner but discards far more data. |
 
+### 9.5 Experiment analysis
+
+| Option | Decision | Reason |
+|---|---|---|
+| Randomize per event or session | Rejected | One user sees both variants, so effects leak between groups. |
+| Randomize per user, analyse per session | Rejected | Correlated sessions understate variance and give false positives. |
+| Randomize and analyse per user | Chosen | Unit of analysis matches unit of randomization; simple, honest statistics. |
+| Count all events of exposed users | Rejected | Pre-exposure events dilute the effect. |
+| Count events from first exposure | Chosen | Only measures what the treatment could have caused. |
+| Bootstrap confidence intervals | Rejected | Hundreds of resamples without caching on serverless; slow. |
+| Bayesian analysis | Rejected for now | Easier to read, but needs a defended prior and a different framework. |
+| z-test and Welch's t-test from aggregates, delta-method CI for relative lift | Chosen | One Spark pass, standard, valid at our sample sizes. |
+| SRM threshold 0.05 | Rejected | Daily checks would raise false alarms routinely. |
+| SRM threshold 0.001, block the result | Chosen | A flag almost always means a real bug. |
+| Daily verdicts | Rejected | Peeking inflates false positives. |
+| Provisional until the planned end | Chosen | Simple and valid for a fixed-horizon test. |
+| Sequential testing (mSPRT, alpha spending) | Deferred | Valid under peeking, but much more math; a stretch idea. |
+| CUPED variance reduction | Deferred | Needs pre-experiment data per user; a stretch idea. |
+
 ## 10. Open questions and risks
 
 - Should sessions longer than some limit (for example 12 hours) be flagged
@@ -330,3 +461,6 @@ revisit once the generator's lateness distribution is measured.
   section 6.
 - Should the replay generator shift the source dates (2019) to the present?
   To decide in phase 2.
+- How does the generator inject a treatment effect into replayed real
+  events (for example adding or removing purchases for one variant) without
+  creating unrealistic sessions? To decide in phase 2.
