@@ -1,0 +1,47 @@
+# Databricks Asset Bundle for the clickstream lakehouse.
+# Per-environment settings live here; logic parameters live in
+# src/clickstream/config.py (see docs/design.md and CLAUDE.md).
+
+bundle:
+  name: clickstream_lakehouse
+
+include:
+  - resources/*.yml
+
+artifacts:
+  # Built on every `databricks bundle deploy` and uploaded with the bundle.
+  # Job tasks install it through their serverless environment.
+  clickstream_wheel:
+    type: whl
+    build: uv build --wheel
+    path: .
+
+variables:
+  catalog:
+    description: Unity Catalog catalog that holds every project schema.
+    default: workspace
+  schema_prefix:
+    description: >-
+      Prefix added to every project schema name. Keeps dev and prod apart
+      inside one catalog (for example dev_clickstream_silver).
+    default: ""
+
+targets:
+  dev:
+    # Prefixes resource names with the user, pauses schedules and deploys
+    # to the user's workspace folder.
+    mode: development
+    default: true
+    workspace:
+      host: https://dbc-8b19668f-3487.cloud.databricks.com
+    variables:
+      schema_prefix: dev_
+
+  prod:
+    # Schedules active; extra deployment safety checks.
+    mode: production
+    workspace:
+      host: https://dbc-8b19668f-3487.cloud.databricks.com
+      root_path: /Workspace/Users/${workspace.current_user.userName}/.bundle/${bundle.name}/${bundle.target}
+    variables:
+      schema_prefix: ""
