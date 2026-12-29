@@ -636,11 +636,106 @@ Notes:
 
 ## 7. Freshness and reliability targets
 
-TODO
+Schedule:
+- The pipeline runs as one scheduled job every `schedule_interval_hours`
+  (bundle variable, default 6), within Free Edition compute limits. Manual
+  runs are used for development and demos.
+
+Freshness, two separate signals:
+- Ingestion lag = now - max(`_ingest_ts`) in silver. It measures whether the
+  pipeline is running, independent of event dates.
+- Processing lag = latest `event_date` in silver - latest `event_date` in
+  gold. It measures whether gold kept up with silver.
+- Target: ingestion lag below 2 x `schedule_interval_hours`, so one missed
+  run is tolerated and two are not. Processing lag of 0 days after a
+  successful run. These are targets, not measured results.
+- Both are checked at the end of each run and written to `dq_results`;
+  breaching the ingestion target sends an alert. This is also how an outage
+  longer than the lookback window is detected (section 5).
+
+Reliability:
+- Idempotency: every task can be rerun for the same input and gives the same
+  tables (MERGE on `event_id`, `replaceWhere` on dates or batches,
+  deterministic ids). This is what makes retries and backfills safe.
+- Retries: each job task retries a small number of times on failure (bundle
+  config). Retries are safe only because of idempotency.
+- A failed fail-level DQ check stops downstream tasks (section 6.5).
+- Every task writes a row to `clickstream_ops.run_log` (job, task,
+  `run_id`, start, end, status, rows in, rows out).
+- Any task failure sends an alert.
+- Landing files and bronze are never deleted by the pipeline, so any date
+  can be rebuilt from bronze.
+
+Recovery runbook:
+- Transient failure: rerun the job.
+- Wrong rule or contract: fix it, then run the backfill job for the affected
+  dates (silver from bronze, then gold).
+- Outage longer than the lookback window: run the backfill job for the
+  outage dates.
 
 ## 8. Architecture
 
-TODO
+### 8.1 Data flow
+
+```
+laptop: Kaggle file -> sample -> upload
+                                   |
+                                   v
+UC volume (clickstream_raw)     replay generator (enrich + inject failures)
+                                   |
+                                   v
+                         landing volume (micro-batch JSON)
+                                   |
+                     Auto Loader, Trigger.AvailableNow
+                                   v
+bronze   clickstream_bronze.events_raw      (everything + ingestion metadata)
+                                   |
+                     parse, contract, validate, dedup
+                                   v
+silver   clickstream_silver.events          clickstream_silver.events_quarantine
+                                   |
+                     lookback-window recompute
+                                   v
+gold     sessions, daily_funnel, retention_cohorts, daily_metrics,
+         experiment_results
+                                   |
+                                   v
+ops      run_log, dq_results, schema_drift_events, data_health_daily,
+         metric_incidents  ->  alerts (Telegram or email webhook)
+                                   |
+                                   v
+         AI/BI dashboard: metrics, incidents, experiments
+```
+
+Checkpoints live in the `clickstream_raw.checkpoints` volume. Catalog name
+and paths are bundle variables.
+
+### 8.2 Job DAG
+
+```
+bronze -> silver -> dq_checks -> sessions -> daily_funnel ----+
+                                    |-----> retention ---------+--> data_health -> incidents -> alerts
+                                    +-----> experiments -------+
+```
+
+- One job defined in an Asset Bundle, with dev and prod targets.
+- At most three tasks run in parallel (funnel, retention, experiments),
+  inside the Free Edition limit of 5 concurrent tasks.
+- Each task is a thin entry point in `jobs/` (read, transform, write); the
+  logic lives in importable modules so it can be unit-tested.
+- A separate backfill job takes a date range and runs silver and gold for
+  it.
+
+### 8.3 Incident detector (outline, designed in phase 8)
+
+- Baseline per metric and slice: same-weekday comparison with a rolling
+  median and MAD, chosen because it is explainable and handles weekly
+  patterns.
+- Triage reads `data_health_daily` for the same window and labels each
+  anomaly.
+- Drill-down ranks slices by their share of the change.
+- Scored against the generator's injection log: precision and recall are
+  reported only from measured runs.
 
 ## 9. Options considered
 
