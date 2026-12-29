@@ -8,6 +8,11 @@ requires-python = ">=3.12,<3.13"
 # runtime. Adding pyspark here would conflict with databricks-connect locally.
 dependencies = []
 
+# Job entry points. Bundle jobs call these through python_wheel_task, and the
+# same commands run locally with `uv run`.
+[project.scripts]
+clickstream-setup = "clickstream.jobs.setup:main"
+
 [dependency-groups]
 dev = [
     # Must stay compatible with the serverless runtime (Spark 4.2, Python 3.12).
