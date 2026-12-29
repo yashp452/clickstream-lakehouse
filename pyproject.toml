@@ -12,6 +12,7 @@ dependencies = []
 # same commands run locally with `uv run`.
 [project.scripts]
 clickstream-setup = "clickstream.jobs.setup:main"
+clickstream-smoke = "clickstream.jobs.smoke:main"
 
 [dependency-groups]
 dev = [

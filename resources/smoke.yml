@@ -1,0 +1,49 @@
+# Platform smoke test: setup, then smoke checks, both from the project wheel.
+# Run: databricks bundle run smoke -t dev
+
+resources:
+  jobs:
+    smoke:
+      name: clickstream_smoke
+      description: >-
+        Checks the deployment chain: wheel install, job parameters, session
+        choice, Delta table and volume round trips. Run after any runtime
+        upgrade.
+
+      # Declared once per job; defaults come from bundle variables, and any
+      # value can be overridden for a single run with --params.
+      parameters:
+        - name: catalog
+          default: ${var.catalog}
+        - name: schema_prefix
+          default: ${var.schema_prefix}
+
+      environments:
+        - environment_key: default
+          spec:
+            # Serverless environment version; fixes the job's Python version.
+            environment_version: "4"
+            dependencies:
+              - ../dist/*.whl
+
+      tasks:
+        - task_key: setup
+          environment_key: default
+          python_wheel_task:
+            package_name: clickstream
+            entry_point: clickstream-setup
+            parameters:
+              - --catalog={{job.parameters.catalog}}
+              - --schema_prefix={{job.parameters.schema_prefix}}
+
+        - task_key: smoke
+          depends_on:
+            - task_key: setup
+          environment_key: default
+          python_wheel_task:
+            package_name: clickstream
+            entry_point: clickstream-smoke
+            parameters:
+              - --expect_databricks=true
+              - --catalog={{job.parameters.catalog}}
+              - --schema_prefix={{job.parameters.schema_prefix}}
