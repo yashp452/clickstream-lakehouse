@@ -5,15 +5,113 @@ Owner: Yash
 
 ## 1. Problem and goals
 
-TODO
+An e-commerce app emits behavioural events (view, cart, purchase, plus app
+events). Product teams make decisions from metrics built on them: sessions,
+conversion, retention, revenue and A/B results. In practice those metrics
+are broken more often by the data than by the product: late events,
+duplicates, malformed records and schema changes in app releases. A number
+that moved is not useful unless someone can say whether it moved because
+users changed or because the pipeline did.
+
+The question this project answers: "Can we trust this number, and if it
+moved, why?"
+
+Goals:
+- Turn raw events into product metrics with written, testable definitions
+  (section 4).
+- Handle late data, duplicates, malformed records, schema drift, reruns and
+  backfills without silent data loss (sections 5 and 6).
+- Detect metric anomalies and label each one "likely data issue" or "likely
+  real business change", with the evidence and the slice that explains it.
+- Analyse A/B experiments and refuse to report results that fail a Sample
+  Ratio Mismatch check.
+- Prove all of the above with injected failures of known type and size, and
+  report only measured results.
+
+Non-goals:
+- Real-time metrics. Streams run as scheduled incremental batches
+  (`Trigger.AvailableNow`), a constraint of the serverless environment.
+- Net revenue, refunds or multiple currencies; the source cannot support
+  them (section 4.4).
+- Machine-learning anomaly detection. A simple, explainable baseline comes
+  first.
+- Identity resolution across devices or anonymous users. `user_id` is taken
+  as given.
 
 ## 2. Users and use cases
 
-TODO
+| User | Question | Served by |
+|---|---|---|
+| Product manager | How are conversion, revenue and retention trending, by app version, platform and category? | Gold tables and the dashboard. |
+| Product manager | Conversion dropped yesterday. Is it real, and where? | Metric incidents with triage label and slice drill-down. |
+| Experiment owner | Did the treatment work, and can I trust the result? | Experiment results with lift, CIs, p-value, SRM status and provisional or final status. |
+| Data engineer on call | Is the pipeline healthy and on time? What broke? | `run_log`, `dq_results`, freshness check, alerts. |
+| Data engineer on call | Late data or a bug fix changed history. How do I repair it? | Idempotent reruns and the parameterised backfill job. |
 
 ## 3. Source data and event contract
 
-TODO
+### 3.1 Source
+
+- Kaggle "eCommerce behavior data from multi category store". Columns:
+  `event_time`, `event_type` (view, cart, purchase), `product_id`,
+  `category_id`, `category_code`, `brand`, `price`, `user_id`,
+  `user_session`.
+- The full dataset is far larger than the Free Edition budget. It is
+  downloaded on the laptop and sampled there to thousands to low millions of
+  rows, then uploaded to a Unity Catalog volume. The sampling method is
+  decided in phase 2; it must sample whole users, not single events, or
+  sessions, funnels and retention fall apart.
+- Known properties that shaped the definitions: purchases without a cart
+  event (section 4.2), frequent nulls in `brand` and `category_code`
+  (section 6.1), no order id, quantity or refunds (section 4.4), a hard start
+  date (section 4.3).
+
+### 3.2 Enrichment by the replay generator
+
+The generator replays the sample in `event_time` order as micro-batch JSON
+files in the landing volume and adds:
+
+| Field | Meaning |
+|---|---|
+| `event_id` | Unique id per event; the deduplication key (section 6.2). |
+| `received_ts` | When the pipeline received the event; stands in for the collection endpoint (section 5). |
+| `app_version` | App release that sent the event; selects the contract (section 6.3). |
+| `device_os` | Platform, for example android, ios, web. |
+| `experiment_id`, `experiment_variant` | Assignment, null when the user is not in an experiment (section 4.5). |
+
+It also injects failures, each controlled by config and logged with its
+type, size and affected rows, so detection can be scored against the truth:
+late events, exact duplicates, malformed records, schema drift, a real
+conversion drop in one slice, a treatment effect and a broken split.
+
+### 3.3 Event contract (silver schema)
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `event_id` | string | yes | |
+| `event_time` | timestamp (UTC) | yes | Attribution time (section 5). |
+| `event_date` | date | derived | UTC date of `event_time`. |
+| `received_ts` | timestamp (UTC) | yes | |
+| `event_type` | string | yes | Allowed set defined per contract version. |
+| `user_id` | long | yes | |
+| `user_session` | string | no | Source session id, used only for the agreement check. |
+| `product_id` | long | for view, cart, purchase | |
+| `category_id` | long | no | |
+| `category_code` | string | no | Warn rule when null. |
+| `brand` | string | no | Warn rule when null. |
+| `price` | double | on purchase | Must not be negative (section 6.1). |
+| `app_version` | string | no | Missing or unknown version uses the latest contract. |
+| `device_os` | string | no | |
+| `experiment_id` | string | no | |
+| `experiment_variant` | string | no | |
+| `_payload_hash` | string | derived | For conflicting-duplicate detection (section 6.2). |
+| `_ingest_ts`, `_source_file`, `_batch_id` | | derived | Ingestion metadata from bronze. |
+
+Contract versions:
+- 1.x: the fields above.
+- 2.x: the schema-drift scenario, for example `price` renamed to
+  `item_price` plus a new field. The exact drift is designed in phase 2 and
+  mapped in `contracts.py` (section 6.3).
 
 ## 4. Metric definitions
 
@@ -637,3 +735,9 @@ revisit once the generator's lateness distribution is measured.
 - How does the generator inject a treatment effect into replayed real
   events (for example adding or removing purchases for one variant) without
   creating unrealistic sessions? To decide in phase 2.
+- How is `event_id` generated? A hash of the source row is reproducible, but
+  the source may contain identical rows, which would then collapse into one
+  event. A random id per replay is unique but changes on regeneration. To
+  decide in phase 2.
+- Does the generator run locally through Databricks Connect or as a job, and
+  where does the sampled source file live? To decide in phase 2.
